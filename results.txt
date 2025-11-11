@@ -1,0 +1,116 @@
+
+======================================================================
+Step 1: Clearing cache directory: cache
+======================================================================
+✔ Cache cleared.
+
+======================================================================
+Step 2: Re-initializing blocklist → blocklist
+======================================================================
+✔ Wrote blocklist with 3 entries.
+
+======================================================================
+Step 3: Building project with warnings suppressed
+======================================================================
+✔ Build completed.
+
+======================================================================
+Step 3.5: Ensuring port 8000 is free
+======================================================================
+✔ Port 8000 is free.
+
+======================================================================
+Step 4: Launching proxy: ./proxy 8000 20
+======================================================================
+✔ Proxy is up.
+
+======================================================================
+Step 5: Fetch reference page directly
+URL: http://netsys.cs.colorado.edu/index.html
+======================================================================
+✔ Saved direct fetch to artifacts/ref_index.html (3348 bytes).
+
+======================================================================
+Step 6: Fetch via proxy
+Proxy: 127.0.0.1:8000
+URL:   http://netsys.cs.colorado.edu/index.html
+======================================================================
+✔ Saved proxy fetch to artifacts/proxy_index.html (3348 bytes).
+
+======================================================================
+Grading Test 1 — "Forwarding and Relaying Data" (60 pts)
+======================================================================
+✔ Files match byte-for-byte. Awarding 60/60.
+
+======================================================================
+Test 2 — "Access website in blocklist" (10 pts)
+======================================================================
+  - http://www.google.com/index.html → BLOCKED (403)
+  - http://mail.yahoo.com/index.html → BLOCKED (403)
+  - http://157.240.28.35/index.html → BLOCKED (403)
+✔ All blocklisted sites correctly returned 403 via proxy. Awarding 10/10.
+
+======================================================================
+Test 3a — "Serve from cache while origin is blocked" (20 pts)
+======================================================================
+(info) Using cached file: cache/add3d1ec3246b3ea109ebe26c40c44cb  (matched lines: 12)
+  (block) Added iptables rule to block TCP:80 to 198.59.7.17
+✔ Served from cache with origin blocked; cached file unchanged. Awarding 20/20.
+  (unblock) Removed iptables block
+
+======================================================================
+Test 3b — "TTL expire → origin re-fetch → cache timestamp updated" (10 pts)
+======================================================================
+(info) Using cached file: cache/add3d1ec3246b3ea109ebe26c40c44cb  (matched lines: 12)
+⏳ Waiting 21 seconds for cache TTL to expire...
+✔ Cache updated after TTL; timestamp increased.
+  cache/add3d1ec3246b3ea109ebe26c40c44cb: Tue Nov 11 15:56:49 2025 → Tue Nov 11 15:57:10 2025
+✔ Content matches reference. Awarding 10/10.
+
+======================================================================
+Test 4 — "Link Prefetch while origin is blocked" (extra 10 pts)
+======================================================================
+✔ Reference fetched: http://netsys.cs.colorado.edu/files/text1.txt → artifacts/ref_text1.txt (41 bytes)
+✔ Reference fetched: http://netsys.cs.colorado.edu/images/apple_ex.png → artifacts/ref_apple_ex.png (34180 bytes)
+  (block) Added iptables rule to block TCP:80 to 198.59.7.17
+  (unblock) Removed iptables block
+
+======================================================================
+Shutting down proxy
+======================================================================
+✔ Proxy stopped.
+Traceback (most recent call last):
+  File "/home/student/Downloads/Web-Proxy-in-C/grade.py", line 704, in <module>
+    main()
+  File "/home/student/Downloads/Web-Proxy-in-C/grade.py", line 688, in main
+    extra_points += test_link_prefetch_extra("127.0.0.1", args.port, args.artifacts_dir)
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/student/Downloads/Web-Proxy-in-C/grade.py", line 611, in test_link_prefetch_extra
+    code, body, headers = fetch_via_proxy_with_headers(url, "127.0.0.1", proxy_port, timeout=20.0)
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/student/Downloads/Web-Proxy-in-C/grade.py", line 225, in fetch_via_proxy_with_headers
+    with opener.open(url, timeout=timeout) as resp:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 515, in open
+    response = self._open(req, data)
+               ^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 532, in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 1373, in http_open
+    return self.do_open(http.client.HTTPConnection, req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 1348, in do_open
+    r = h.getresponse()
+        ^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/http/client.py", line 1428, in getresponse
+    response.begin()
+  File "/usr/lib/python3.12/http/client.py", line 331, in begin
+    version, status, reason = self._read_status()
+                              ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/http/client.py", line 300, in _read_status
+    raise RemoteDisconnected("Remote end closed connection without"
+http.client.RemoteDisconnected: Remote end closed connection without response

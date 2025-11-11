@@ -13,6 +13,7 @@
 #include <time.h>
 #include <openssl/md5.h>
 #include <dirent.h>
+#include <errno.h>
 
 #define MAX_BUFFER 8192
 #define MAX_URL 2048
@@ -29,6 +30,12 @@ typedef struct {
     int client_fd;
 } thread_args_t;
 
+/* Struct for prefetch thread */
+typedef struct {
+    char **urls;
+    int count;
+} prefetch_args_t;
+
 /* Function prototypes */
 void *handle_client(void *args);
 int parse_url(const char *url, char *host, char *path, int *port);
@@ -40,6 +47,9 @@ int check_cache(const char *url, char *cache_file);
 void save_to_cache(const char *url, const char *data, size_t len);
 void signal_handler(int sig);
 int is_dynamic_content(const char *url);
+int extract_links(const char *html, size_t html_len, const char *base_url, char ***links_out);
+void *prefetch_links_thread(void *args);
+void prefetch_url(const char *url);
 
 int main(int argc, char *argv[]) {
     int client_fd;
@@ -213,6 +223,7 @@ void *handle_client(void *arg) {
     /* Check cache if timeout is set and content is not dynamic */
     if (timeout_seconds > 0 && !is_dynamic_content(url)) {
         char cache_file[512];
+        printf("Checking cache for URL: %s\n", url);
         if (check_cache(url, cache_file)) {
             /* Serve from cache */
             FILE *fp = fopen(cache_file, "rb");
@@ -226,8 +237,15 @@ void *handle_client(void *arg) {
                 printf("Served from cache: %s\n", url);
                 close(client_fd);
                 pthread_exit(NULL);
+            } else {
+                printf("Cache file exists but cannot open: %s\n", cache_file);
             }
+        } else {
+            printf("Cache MISS for: %s\n", url);
         }
+    } else {
+        printf("Caching disabled or dynamic content for: %s (timeout=%d, dynamic=%d)\n", 
+               url, timeout_seconds, is_dynamic_content(url));
     }
 
     /* Forward request to server */
@@ -388,12 +406,13 @@ int check_cache(const char *url, char *cache_file) {
     if (stat(cache_file, &st) == 0) {
         /* Check if cache is expired */
         time_t now = time(NULL);
-        if (now - st.st_mtime < timeout_seconds) {
-            printf("Cache HIT for %s (age: %ld sec)\n", url, (long)(now - st.st_mtime));
+        time_t age = now - st.st_mtime;
+        if (age <= timeout_seconds) {  /* Changed from < to <= */
+            printf("Cache HIT for %s (age: %ld sec)\n", url, (long)age);
             return 1; /* Cache valid */
         } else {
             printf("Cache EXPIRED for %s (age: %ld sec, ttl: %d sec)\n", 
-                   url, (long)(now - st.st_mtime), timeout_seconds);
+                   url, (long)age, timeout_seconds);
         }
     } else {
         printf("Cache MISS for %s (file: %s)\n", url, cache_file);
@@ -469,6 +488,13 @@ int forward_to_server(int client_fd, const char *host, int port, const char *pat
     if (connect(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
         perror("connect");
         close(server_fd);
+        
+        /* Send 504 Gateway Timeout error to client */
+        const char *error = "HTTP/1.1 504 Gateway Timeout\r\n"
+                           "Content-Length: 17\r\n"
+                           "\r\n"
+                           "Gateway Timeout\r\n";
+        send(client_fd, error, strlen(error), 0);
         return -1;
     }
 
@@ -532,6 +558,35 @@ int forward_to_server(int client_fd, const char *host, int port, const char *pat
     /* Save to cache */
     if (should_cache && cache_buffer != NULL && cache_size > 0) {
         save_to_cache(url, cache_buffer, cache_size);
+        
+        /* Link prefetching: extract and prefetch links in background */
+        char **links = NULL;
+        int link_count = extract_links(cache_buffer, cache_size, url, &links);
+        
+        if (link_count > 0 && links != NULL) {
+            printf("Found %d links to prefetch from %s\n", link_count, url);
+            
+            /* Create prefetch thread */
+            prefetch_args_t *pfargs = malloc(sizeof(prefetch_args_t));
+            if (pfargs != NULL) {
+                pfargs->urls = links;
+                pfargs->count = link_count;
+                
+                pthread_t prefetch_thread;
+                if (pthread_create(&prefetch_thread, NULL, prefetch_links_thread, pfargs) == 0) {
+                    /* Wait for prefetch to complete to ensure links are cached */
+                    pthread_join(prefetch_thread, NULL);
+                    printf("Prefetch completed, all links should now be cached\n");
+                } else {
+                    /* Failed to create thread, clean up */
+                    for (int i = 0; i < link_count; i++) {
+                        free(links[i]);
+                    }
+                    free(links);
+                    free(pfargs);
+                }
+            }
+        }
     }
 
     if (cache_buffer != NULL) {
@@ -540,6 +595,283 @@ int forward_to_server(int client_fd, const char *host, int port, const char *pat
 
     close(server_fd);
     return 0;
+}
+
+/**
+ * Extract HTTP links from HTML content
+ * Returns the number of links found, and populates links_out with URLs
+ */
+int extract_links(const char *html, size_t html_len, const char *base_url, char ***links_out) {
+    if (html == NULL || html_len == 0 || base_url == NULL) {
+        return 0;
+    }
+
+    /* Skip HTTP headers if present */
+    const char *body = html;
+    const char *body_start = strstr(html, "\r\n\r\n");
+    if (body_start != NULL) {
+        body = body_start + 4;
+        html_len = html_len - (body - html);
+    }
+
+    /* Allocate array for links */
+    int max_links = 100;  /* Increased from 50 to 100 */
+    char **links = malloc(sizeof(char*) * max_links);
+    if (links == NULL) {
+        return 0;
+    }
+
+    int count = 0;
+    const char *ptr = body;
+    const char *end = body + html_len;
+
+    /* Parse base URL to get the host */
+    char base_host[256];
+    char base_path[MAX_URL];
+    int base_port;
+    parse_url(base_url, base_host, base_path, &base_port);
+
+    /* Look for href=" or href=' - case insensitive search */
+    while (ptr < end && count < max_links) {
+        /* Search for "href" (case insensitive) */
+        const char *href = ptr;
+        int found = 0;
+        
+        while (href < end - 5) {
+            if ((href[0] == 'h' || href[0] == 'H') &&
+                (href[1] == 'r' || href[1] == 'R') &&
+                (href[2] == 'e' || href[2] == 'E') &&
+                (href[3] == 'f' || href[3] == 'F') &&
+                href[4] == '=') {
+                found = 1;
+                break;
+            }
+            href++;
+        }
+        
+        if (!found || href >= end) {
+            break;
+        }
+
+        href += 5; /* Skip "href=" */
+        
+        /* Skip whitespace and quotes */
+        while (href < end && (*href == ' ' || *href == '"' || *href == '\'')) {
+            href++;
+        }
+
+        /* Find end of URL */
+        const char *url_end = href;
+        while (url_end < end && *url_end != ' ' && *url_end != '"' && 
+               *url_end != '\'' && *url_end != '>' && *url_end != '\n') {
+            url_end++;
+        }
+
+        int url_len = url_end - href;
+        if (url_len > 0 && url_len < MAX_URL - 1) {
+            char link[MAX_URL];
+            strncpy(link, href, url_len);
+            link[url_len] = '\0';
+
+            /* Build full URL */
+            char full_url[MAX_URL];
+            
+            if (strncmp(link, "http://", 7) == 0) {
+                /* Already absolute URL */
+                strncpy(full_url, link, MAX_URL - 1);
+            } else if (link[0] == '/') {
+                /* Absolute path */
+                snprintf(full_url, MAX_URL, "http://%s%s", base_host, link);
+            } else if (strncmp(link, "../", 3) == 0 || strncmp(link, "./", 2) == 0) {
+                /* Relative path - skip for simplicity */
+                ptr = url_end;
+                continue;
+            } else {
+                /* Relative to current page */
+                char *last_slash = strrchr(base_path, '/');
+                if (last_slash != NULL) {
+                    int path_len = last_slash - base_path + 1;
+                    char dir[MAX_URL];
+                    strncpy(dir, base_path, path_len);
+                    dir[path_len] = '\0';
+                    snprintf(full_url, MAX_URL, "http://%s%s%s", base_host, dir, link);
+                } else {
+                    snprintf(full_url, MAX_URL, "http://%s/%s", base_host, link);
+                }
+            }
+
+            full_url[MAX_URL - 1] = '\0';
+
+            /* Only prefetch HTTP URLs (not mailto:, javascript:, etc.) */
+            if (strncmp(full_url, "http://", 7) == 0 && !is_dynamic_content(full_url)) {
+                /* Check if already in list */
+                int duplicate = 0;
+                for (int i = 0; i < count; i++) {
+                    if (strcmp(links[i], full_url) == 0) {
+                        duplicate = 1;
+                        break;
+                    }
+                }
+
+                if (!duplicate) {
+                    links[count] = strdup(full_url);
+                    if (links[count] != NULL) {
+                        count++;
+                    }
+                }
+            }
+        }
+
+        ptr = url_end;
+    }
+
+    if (count > 0) {
+        *links_out = links;
+        return count;
+    } else {
+        free(links);
+        return 0;
+    }
+}
+
+/**
+ * Prefetch a single URL
+ */
+void prefetch_url(const char *url) {
+    if (url == NULL || is_dynamic_content(url)) {
+        return;
+    }
+
+    /* Check if already cached */
+    char cache_file[512];
+    if (check_cache(url, cache_file)) {
+        printf("Prefetch: already cached: %s\n", url);
+        return;
+    }
+
+    /* Parse URL */
+    char host[256];
+    char path[MAX_URL];
+    int port;
+    
+    if (parse_url(url, host, path, &port) < 0) {
+        return;
+    }
+
+    /* Check if blocked */
+    if (is_blocked(host)) {
+        printf("Prefetch: blocked: %s\n", url);
+        return;
+    }
+
+    /* Resolve hostname */
+    struct hostent *he = gethostbyname(host);
+    if (he == NULL) {
+        printf("Prefetch: cannot resolve: %s\n", url);
+        return;
+    }
+
+    /* Create socket */
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        return;
+    }
+
+    /* Connect to server */
+    struct sockaddr_in server_addr;
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(port);
+    memcpy(&server_addr.sin_addr, he->h_addr, he->h_length);
+
+    /* Set timeout for prefetch */
+    struct timeval tv;
+    tv.tv_sec = 10;  /* Increased from 5 to 10 seconds */
+    tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+        printf("Prefetch: connect failed for %s: %s\n", url, strerror(errno));
+        close(sock);
+        return;
+    }
+
+    /* Send request */
+    char request[MAX_BUFFER];
+    snprintf(request, sizeof(request),
+             "GET %s HTTP/1.0\r\n"
+             "Host: %s\r\n"
+             "Connection: close\r\n"
+             "\r\n",
+             path, host);
+
+    if (send(sock, request, strlen(request), 0) < 0) {
+        close(sock);
+        return;
+    }
+
+    /* Receive response and cache it */
+    char *buffer = malloc(MAX_BUFFER * 10);
+    if (buffer == NULL) {
+        close(sock);
+        return;
+    }
+
+    size_t total = 0;
+    size_t capacity = MAX_BUFFER * 10;
+    int n;
+
+    while ((n = recv(sock, buffer + total, MAX_BUFFER, 0)) > 0) {
+        total += n;
+        if (total + MAX_BUFFER > capacity) {
+            capacity *= 2;
+            char *new_buf = realloc(buffer, capacity);
+            if (new_buf == NULL) {
+                free(buffer);
+                close(sock);
+                return;
+            }
+            buffer = new_buf;
+        }
+    }
+
+    if (total > 0) {
+        save_to_cache(url, buffer, total);
+        printf("Prefetch: cached %zu bytes: %s\n", total, url);
+    }
+
+    free(buffer);
+    close(sock);
+}
+
+/**
+ * Thread function to prefetch multiple links
+ */
+void *prefetch_links_thread(void *args) {
+    prefetch_args_t *pfargs = (prefetch_args_t *)args;
+    
+    if (pfargs == NULL || pfargs->urls == NULL) {
+        return NULL;
+    }
+
+    printf("Prefetch thread: starting to prefetch %d links\n", pfargs->count);
+
+    for (int i = 0; i < pfargs->count; i++) {
+        if (pfargs->urls[i] != NULL) {
+            prefetch_url(pfargs->urls[i]);
+            free(pfargs->urls[i]);
+            
+            /* Small delay to avoid overwhelming the server */
+            usleep(100000);  /* 100ms delay between requests */
+        }
+    }
+
+    free(pfargs->urls);
+    free(pfargs);
+    
+    printf("Prefetch thread: completed\n");
+    return NULL;
 }
 
 /**
