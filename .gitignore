@@ -1,0 +1,16 @@
+cat > .gitignore << 'EOF'
+# Compiled files
+proxy
+*.o
+*.out
+
+# Runtime directories
+cache/
+artifacts/
+
+# Logs
+*.log
+
+# OS files
+.DS_Store
+EOF
