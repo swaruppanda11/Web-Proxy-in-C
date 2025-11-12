@@ -224,6 +224,8 @@ void *handle_client(void *arg) {
     if (timeout_seconds > 0 && !is_dynamic_content(url)) {
         char cache_file[512];
         printf("Checking cache for URL: %s\n", url);
+        
+        /* First check for valid (non-expired) cache */
         if (check_cache(url, cache_file)) {
             /* Serve from cache */
             FILE *fp = fopen(cache_file, "rb");
@@ -241,15 +243,51 @@ void *handle_client(void *arg) {
                 printf("Cache file exists but cannot open: %s\n", cache_file);
             }
         } else {
-            printf("Cache MISS for: %s\n", url);
+            /* Cache miss or expired - will try origin below, but remember cache file location */
+            printf("Cache MISS or EXPIRED for: %s\n", url);
         }
     } else {
         printf("Caching disabled or dynamic content for: %s (timeout=%d, dynamic=%d)\n", 
                url, timeout_seconds, is_dynamic_content(url));
     }
 
-    /* Forward request to server */
-    forward_to_server(client_fd, host, port, path, buffer, url);
+    /* Try to forward to server */
+    int forward_result = forward_to_server(client_fd, host, port, path, buffer, url);
+    
+    /* If forwarding failed and we have expired cache, serve stale cache */
+    if (forward_result < 0 && timeout_seconds > 0 && !is_dynamic_content(url)) {
+        char hash[33];
+        md5_hash(url, hash);
+        char full_path[512];
+        snprintf(full_path, sizeof(full_path), "%s/%s", CACHE_DIR, hash);
+        
+        struct stat st;
+        if (stat(full_path, &st) == 0) {
+            /* We have a cached file (even if expired) - serve it */
+            FILE *fp = fopen(full_path, "rb");
+            if (fp != NULL) {
+                char cache_buffer[MAX_BUFFER];
+                size_t bytes;
+                while ((bytes = fread(cache_buffer, 1, MAX_BUFFER, fp)) > 0) {
+                    send(client_fd, cache_buffer, bytes, 0);
+                }
+                fclose(fp);
+                printf("Served STALE cache (origin unreachable): %s\n", url);
+                close(client_fd);
+                pthread_exit(NULL);
+            }
+        }
+    }
+    
+    /* If we got here and forward failed, send 504 error */
+    if (forward_result < 0) {
+        const char *error = "HTTP/1.1 504 Gateway Timeout\r\n"
+                           "Content-Length: 17\r\n"
+                           "\r\n"
+                           "Gateway Timeout\r\n";
+        send(client_fd, error, strlen(error), 0);
+    }
+    
     printf("Forwarded request for: %s\n", url);
 
     close(client_fd);
@@ -488,14 +526,7 @@ int forward_to_server(int client_fd, const char *host, int port, const char *pat
     if (connect(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
         perror("connect");
         close(server_fd);
-        
-        /* Send 504 Gateway Timeout error to client */
-        const char *error = "HTTP/1.1 504 Gateway Timeout\r\n"
-                           "Content-Length: 17\r\n"
-                           "\r\n"
-                           "Gateway Timeout\r\n";
-        send(client_fd, error, strlen(error), 0);
-        return -1;
+        return -1;  /* Let caller decide how to handle (maybe serve stale cache) */
     }
 
     /* Reconstruct HTTP request with proper headers */
@@ -574,9 +605,9 @@ int forward_to_server(int client_fd, const char *host, int port, const char *pat
                 
                 pthread_t prefetch_thread;
                 if (pthread_create(&prefetch_thread, NULL, prefetch_links_thread, pfargs) == 0) {
-                    /* Wait for prefetch to complete to ensure links are cached */
-                    pthread_join(prefetch_thread, NULL);
-                    printf("Prefetch completed, all links should now be cached\n");
+                    /* Detach thread so it runs in background */
+                    pthread_detach(prefetch_thread);
+                    printf("Prefetch thread started in background\n");
                 } else {
                     /* Failed to create thread, clean up */
                     for (int i = 0; i < link_count; i++) {
@@ -862,8 +893,8 @@ void *prefetch_links_thread(void *args) {
             prefetch_url(pfargs->urls[i]);
             free(pfargs->urls[i]);
             
-            /* Small delay to avoid overwhelming the server */
-            usleep(100000);  /* 100ms delay between requests */
+            /* Delay to avoid rate limiting */
+            usleep(50000);  /* 50ms delay */
         }
     }
 
